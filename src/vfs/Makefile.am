@@ -6,6 +6,10 @@ libmc_vfs_la_SOURCES = plugins_init.c plugins_init.h
 SUBDIRS = local
 libmc_vfs_la_LIBADD = local/libvfs-local.la
 
+
+SUBDIRS += smbfs
+libmc_vfs_la_LIBADD += smbfs/libvfs-smbfs.la
+
 if ENABLE_VFS_CPIO
 SUBDIRS += cpio
 libmc_vfs_la_LIBADD += cpio/libvfs-cpio.la

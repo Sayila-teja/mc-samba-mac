@@ -1,0 +1,128 @@
+// VERSION 3: FAKE FILE LISTING
+#include <config.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <dirent.h>
+
+// Midnight Commander VFS headers
+#include "lib/global.h"
+#include "lib/vfs/vfs.h"
+#include "lib/vfs/utilvfs.h"
+#include "lib/vfs/xdirentry.h"
+#include "lib/vfs/path.h"
+
+#include <libsmbclient.h>
+
+#define SMBFS_NAME "smbfs"
+
+void vfs_init_smbfs (void);
+
+static struct vfs_class smbfs_subclass;
+struct vfs_class *vfs_smbfs_ops = &smbfs_subclass;
+
+// ---------------------------------------------------------------------------------------------
+// AUTHENTICATION
+// ---------------------------------------------------------------------------------------------
+static void
+smbfs_auth_callback (const char *server, const char *share,
+                     char *workgroup, int wgmaxlen,
+                     char *username, int unmaxlen,
+                     char *password, int pwmaxlen)
+{
+    (void) server; (void) share; (void) workgroup;
+    (void) wgmaxlen; (void) pwmaxlen; (void) password;
+    if (username[0] == 0) strncpy(username, "guest", unmaxlen - 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// STAT (The "Does it exist?" function)
+// ---------------------------------------------------------------------------------------------
+static int
+smbfs_stat (const vfs_path_t *vpath, struct stat *buf)
+{
+    (void) vpath;
+    memset (buf, 0, sizeof (*buf));
+    
+    // Pretend everything is a Directory
+    buf->st_mode = S_IFDIR | 0755;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// DIRECTORY LISTING (The "What is inside?" functions)
+// ---------------------------------------------------------------------------------------------
+
+// 1. OPEN: Just return a dummy pointer (non-NULL) to say "Open successful"
+static void *
+smbfs_opendir (const vfs_path_t *vpath)
+{
+    (void) vpath;
+    return (void *)1; // Dummy handle
+}
+
+// 2. READ: Return a fake file, then stop
+static void *
+smbfs_readdir (void *data)
+{
+    static struct dirent fake_entry;
+    static int counter = 0;
+    
+    (void) data;
+
+    // Reset counter if we are just starting (this is a hack for testing)
+    // In real code, 'data' would track position.
+    if (counter > 0) {
+        counter = 0;
+        return NULL; // End of list
+    }
+
+    // Create the fake file entry
+    memset(&fake_entry, 0, sizeof(fake_entry));
+    strcpy(fake_entry.d_name, "HELLO_WORLD.txt");
+    fake_entry.d_ino = 1;
+    
+    counter++;
+    return &fake_entry;
+}
+
+// 3. CLOSE: Clean up
+static int
+smbfs_closedir (void *data)
+{
+    (void) data;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// INITIALIZATION & REGISTRATION
+// ---------------------------------------------------------------------------------------------
+static int smbfs_init (struct vfs_class *me) {
+    (void) me;
+    return (smbc_init(smbfs_auth_callback, 0) < 0) ? 0 : 1;
+}
+
+static void smbfs_done (struct vfs_class *me) { (void) me; }
+static void smbfs_fill_names (struct vfs_class *me, fill_names_f func) { (void) me; (void) func; }
+
+void vfs_init_smbfs (void)
+{
+    vfs_init_class (&smbfs_subclass, SMBFS_NAME, VFSF_REMOTE, "smb");
+    
+    vfs_smbfs_ops->init = smbfs_init;
+    vfs_smbfs_ops->done = smbfs_done;
+    vfs_smbfs_ops->fill_names = smbfs_fill_names;
+    
+    // Capabilities
+    vfs_smbfs_ops->stat = smbfs_stat;
+    vfs_smbfs_ops->lstat = smbfs_stat;
+    
+    // Directory Operations
+    vfs_smbfs_ops->opendir = smbfs_opendir;
+    vfs_smbfs_ops->readdir = smbfs_readdir;
+    vfs_smbfs_ops->closedir = smbfs_closedir;
+    
+    vfs_register_class (vfs_smbfs_ops);
+}

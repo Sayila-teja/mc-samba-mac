@@ -1,0 +1,204 @@
+// smbfs.c - ENV VAR AUTH + PER-ENTRY STAT
+// Reads credentials from environment variables: SMB_USER, SMB_PASS, SMB_WORKGROUP
+#define _DARWIN_C_SOURCE 1
+
+#include <config.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include "lib/global.h"
+#include "lib/vfs/vfs.h"
+#include "lib/vfs/utilvfs.h"
+#include "lib/vfs/xdirentry.h"
+#include "lib/vfs/path.h"
+#include <libsmbclient.h>
+
+#define SMBFS_NAME "smbfs"
+#define URL_MAX 1024
+
+struct smb_dir_handle {
+    int fd;
+    char base_url[URL_MAX];
+};
+
+/* Helper: normalize input into smb://... */
+static void
+make_valid_url(const char *input, char *output, size_t size)
+{
+    const char *start = strstr(input, "smb://");
+    if (start) {
+        snprintf(output, size, "%s", start);
+    } else if (input[0] == '/') {
+        snprintf(output, size, "smb://127.0.0.1%s", input);
+    } else {
+        snprintf(output, size, "smb://%s", input);
+    }
+}
+
+/* Auth callback: read from environment variables */
+static void
+smbfs_auth_callback (const char *server, const char *share,
+                     char *workgroup, int wgmaxlen,
+                     char *username, int unmaxlen,
+                     char *password, int pwmaxlen)
+{
+    const char *env_user = getenv("SMB_USER");
+    const char *env_pass = getenv("SMB_PASS");
+    const char *env_wg   = getenv("SMB_WORKGROUP");
+
+    if (env_user && env_user[0] != '\0') {
+        strncpy(username, env_user, unmaxlen - 1);
+        username[unmaxlen - 1] = '\0';
+    } else {
+        username[0] = '\0';
+    }
+
+    if (env_pass && env_pass[0] != '\0') {
+        strncpy(password, env_pass, pwmaxlen - 1);
+        password[pwmaxlen - 1] = '\0';
+    } else {
+        password[0] = '\0';
+    }
+
+    if (env_wg && env_wg[0] != '\0') {
+        strncpy(workgroup, env_wg, wgmaxlen - 1);
+        workgroup[wgmaxlen - 1] = '\0';
+    } else {
+        workgroup[0] = '\0';
+    }
+}
+
+/* stat for vfs_path_t */
+static int
+smbfs_stat (const vfs_path_t *vpath, struct stat *buf)
+{
+    char url[URL_MAX];
+    make_valid_url(vfs_path_as_str(vpath), url, sizeof(url));
+    size_t len = strlen(url);
+    if (len > 1 && url[len - 1] == '/')
+        url[len - 1] = '\0';
+    if (smbc_stat(url, buf) < 0)
+        return -1;
+    return 0;
+}
+
+/* fstat for open file descriptors */
+static int
+smbfs_fstat (void *data, struct stat *buf)
+{
+    int fd = (int)(long)data;
+    if (smbc_fstat(fd, buf) < 0)
+        return -1;
+    return 0;
+}
+
+/* opendir: store fd and base URL in a small handle */
+static void *
+smbfs_opendir (const vfs_path_t *vpath)
+{
+    char url[URL_MAX];
+    make_valid_url(vfs_path_as_str(vpath), url, sizeof(url));
+
+    int fd = smbc_opendir(url);
+    if (fd < 0)
+        return NULL;
+
+    struct smb_dir_handle *h = malloc(sizeof(*h));
+    if (!h) {
+        smbc_closedir(fd);
+        return NULL;
+    }
+    h->fd = fd;
+    strncpy(h->base_url, url, sizeof(h->base_url) - 1);
+    h->base_url[sizeof(h->base_url) - 1] = '\0';
+    size_t l = strlen(h->base_url);
+    if (l > 1 && h->base_url[l - 1] == '/')
+        h->base_url[l - 1] = '\0';
+
+    return (void *)h;
+}
+
+/* readdir: stat each entry and populate vfs_dirent */
+static struct vfs_dirent *
+smbfs_readdir (void *data)
+{
+    struct smb_dir_handle *h = (struct smb_dir_handle *)data;
+    if (!h) return NULL;
+
+    struct smbc_dirent *smb_entry = smbc_readdir(h->fd);
+    if (!smb_entry) return NULL;
+
+    static struct vfs_dirent vfs_entry;
+    memset(&vfs_entry, 0, sizeof(vfs_entry));
+
+    vfs_entry.d_name = strdup(smb_entry->name);
+    if (!vfs_entry.d_name) return NULL;
+
+    char entry_url[URL_MAX];
+    if (snprintf(entry_url, sizeof(entry_url), "%s/%s", h->base_url, smb_entry->name) >= (int)sizeof(entry_url)) {
+        strncpy(entry_url, h->base_url, sizeof(entry_url) - 1);
+        entry_url[sizeof(entry_url) - 1] = '\0';
+    }
+
+    struct stat st;
+    if (smbc_stat(entry_url, &st) == 0) {
+        vfs_entry.d_ino = st.st_ino ? st.st_ino : 0;
+        if (S_ISDIR(st.st_mode)) vfs_entry.d_type = DT_DIR;
+        else if (S_ISREG(st.st_mode)) vfs_entry.d_type = DT_REG;
+        else if (S_ISLNK(st.st_mode)) vfs_entry.d_type = DT_LNK;
+        else vfs_entry.d_type = DT_UNKNOWN;
+    } else {
+        vfs_entry.d_ino = 0;
+        if (smb_entry->smbc_type == SMBC_DIR) vfs_entry.d_type = DT_DIR;
+        else if (smb_entry->smbc_type == SMBC_FILE) vfs_entry.d_type = DT_REG;
+        else vfs_entry.d_type = DT_UNKNOWN;
+    }
+
+    return &vfs_entry;
+}
+
+/* closedir: close and free handle */
+static int
+smbfs_closedir (void *data)
+{
+    struct smb_dir_handle *h = (struct smb_dir_handle *)data;
+    if (!h) return -1;
+    int rc = smbc_closedir(h->fd);
+    free(h);
+    return rc;
+}
+
+static int smbfs_dummy_path (const vfs_path_t *vpath) { (void) vpath; return 0; }
+
+static int smbfs_init (struct vfs_class *me)
+{
+    if (smbc_init(smbfs_auth_callback, 0) < 0) return 0;
+    return 1;
+}
+
+static void smbfs_done (struct vfs_class *me) { (void) me; }
+static void smbfs_fill_names (struct vfs_class *me, fill_names_f func) { (void) me; (void) func; }
+
+void vfs_init_smbfs (void);
+static struct vfs_class smbfs_subclass;
+static struct vfs_class *vfs_smbfs_ops = &smbfs_subclass;
+
+void vfs_init_smbfs (void)
+{
+    vfs_init_class (&smbfs_subclass, SMBFS_NAME, VFSF_REMOTE, "smb");
+    vfs_smbfs_ops->init = smbfs_init;
+    vfs_smbfs_ops->done = smbfs_done;
+    vfs_smbfs_ops->fill_names = smbfs_fill_names;
+    vfs_smbfs_ops->stat = smbfs_stat;
+    vfs_smbfs_ops->lstat = smbfs_stat;
+    vfs_smbfs_ops->fstat = smbfs_fstat;
+    vfs_smbfs_ops->opendir = smbfs_opendir;
+    vfs_smbfs_ops->readdir = smbfs_readdir;
+    vfs_smbfs_ops->closedir = smbfs_closedir;
+    vfs_smbfs_ops->chdir = smbfs_dummy_path;
+    vfs_smbfs_ops->unlink = smbfs_dummy_path;
+    vfs_smbfs_ops->rmdir = smbfs_dummy_path;
+    vfs_register_class (vfs_smbfs_ops);
+}

@@ -642,6 +642,9 @@ src/vfs/tar/Makefile
 
 src/vfs/undelfs/Makefile
 
+
+src/vfs/smbfs/Makefile
+
 lib/Makefile
 lib/event/Makefile
 lib/filehighlight/Makefile

@@ -72,6 +72,10 @@
 
 #include "plugins_init.h"
 
+extern void vfs_init_smbfs(void);
+/**** Teja Addded above 1 line ****/
+
+
 /*** global variables ****************************************************************************/
 
 /*** file scope macro definitions ****************************************************************/
@@ -118,6 +122,13 @@ vfs_plugins_init (void)
 #ifdef ENABLE_VFS_SHELL
     vfs_init_shell ();
 #endif
+
+
+/*** below function added by teja****/
+
+    // ADD THIS LINE:
+    vfs_init_smbfs ();
 }
+
 
 /* --------------------------------------------------------------------------------------------- */

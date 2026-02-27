@@ -1,0 +1,140 @@
+// VERSION 21: THE FINAL STABLE (No Malloc, Real Auth)
+// -----------------------------------------------------------------------------
+// 1. Reverts to the STABLE logic (Fixes the crash).
+// 2. Removes the 'malloc' causing the memory error.
+// 3. YOU MUST ENTER YOUR PASSWORD BELOW.
+// -----------------------------------------------------------------------------
+#define _DARWIN_C_SOURCE 1
+
+#include <config.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include "lib/global.h"
+#include "lib/vfs/vfs.h"
+#include "lib/vfs/utilvfs.h"
+#include "lib/vfs/xdirentry.h"
+#include "lib/vfs/path.h"
+#include <libsmbclient.h>
+
+#define SMBFS_NAME "smbfs"
+
+// ---------------------------------------------------------------------------------------------
+// URL FIXER (Ensures the link path is correct)
+// ---------------------------------------------------------------------------------------------
+static void fix_url(const char *input, char *output, size_t size) {
+    const char *found = strstr(input, "smb://");
+    if (found) {
+        snprintf(output, size, "%s", found);
+    } else if (input[0] == '/') {
+        // Force 127.0.0.1 as proven by your smbutil test
+        snprintf(output, size, "smb://127.0.0.1%s", input);
+    } else {
+        snprintf(output, size, "smb://%s", input);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// AUTHENTICATION (ENTER PASSWORD HERE)
+// ---------------------------------------------------------------------------------------------
+static void
+smbfs_auth_callback (const char *server, const char *share,
+                     char *workgroup, int wgmaxlen,
+                     char *username, int unmaxlen,
+                     char *password, int pwmaxlen)
+{
+    (void) server; (void) share; (void) workgroup; (void) wgmaxlen; (void) pwmaxlen;
+    
+    // 1. USERNAME (Matches your smbutil command)
+    strncpy(username, "teja", unmaxlen - 1);
+    
+    // 2. PASSWORD (Matches your smbutil command)
+    // REPLACE THIS TEXT WITH YOUR REAL PASSWORD!
+    strncpy(password, "teja", pwmaxlen - 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// REAL FUNCTIONS (Stable Logic - No Crash)
+// ---------------------------------------------------------------------------------------------
+
+static int smbfs_stat (const vfs_path_t *vpath, struct stat *buf) {
+    char url[1024];
+    fix_url(vfs_path_as_str(vpath), url, sizeof(url));
+    // Check if file exists
+    if (smbc_stat(url, buf) < 0) return -1;
+    return 0;
+}
+
+static int smbfs_fstat (void *data, struct stat *buf) {
+    int fd = (int)(long)data; // Simple cast, safe on Mac
+    if (smbc_fstat(fd, buf) < 0) return -1;
+    return 0;
+}
+
+static void * smbfs_opendir (const vfs_path_t *vpath) {
+    char url[1024];
+    fix_url(vfs_path_as_str(vpath), url, sizeof(url));
+
+    int fd = smbc_opendir(url);
+    if (fd < 0) return NULL;
+    
+    // Return integer as pointer (Stable Method)
+    return (void *)(long)fd;
+}
+
+static struct vfs_dirent * smbfs_readdir (void *data) {
+    int fd = (int)(long)data;
+    struct smbc_dirent *smb_entry;
+    static struct vfs_dirent vfs_entry;
+    
+    // Read next file
+    smb_entry = smbc_readdir(fd);
+    if (!smb_entry) return NULL;
+
+    // Convert to MC format
+    memset(&vfs_entry, 0, sizeof(vfs_entry));
+    vfs_entry.d_name = smb_entry->name;
+    return &vfs_entry;
+}
+
+static int smbfs_closedir (void *data) {
+    int fd = (int)(long)data;
+    return smbc_closedir(fd); // Just close, NO free()
+}
+
+static int smbfs_dummy_path (const vfs_path_t *vpath) { (void) vpath; return 0; }
+
+// ---------------------------------------------------------------------------------------------
+// INIT
+// ---------------------------------------------------------------------------------------------
+static int smbfs_init (struct vfs_class *me) {
+    if (smbc_init(smbfs_auth_callback, 0) < 0) return 0;
+    return 1;
+}
+
+static void smbfs_done (struct vfs_class *me) { (void) me; }
+static void smbfs_fill_names (struct vfs_class *me, fill_names_f func) { (void) me; (void) func; }
+
+void vfs_init_smbfs (void);
+static struct vfs_class smbfs_subclass;
+static struct vfs_class *vfs_smbfs_ops = &smbfs_subclass;
+
+void vfs_init_smbfs (void)
+{
+    vfs_init_class (&smbfs_subclass, SMBFS_NAME, VFSF_REMOTE, "smb");
+    vfs_smbfs_ops->init = smbfs_init;
+    vfs_smbfs_ops->done = smbfs_done;
+    vfs_smbfs_ops->fill_names = smbfs_fill_names;
+    vfs_smbfs_ops->stat = smbfs_stat;
+    vfs_smbfs_ops->lstat = smbfs_stat;
+    vfs_smbfs_ops->fstat = smbfs_fstat;
+    vfs_smbfs_ops->opendir = smbfs_opendir;
+    vfs_smbfs_ops->readdir = smbfs_readdir;
+    vfs_smbfs_ops->closedir = smbfs_closedir;
+    vfs_smbfs_ops->chdir = smbfs_dummy_path;
+    vfs_smbfs_ops->unlink = smbfs_dummy_path;
+    vfs_smbfs_ops->rmdir = smbfs_dummy_path;
+    vfs_register_class (vfs_smbfs_ops);
+}

@@ -1,0 +1,169 @@
+#include <config.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <libsmbclient.h>
+
+/* MC Internal Headers */
+#include "lib/global.h"
+#include "lib/vfs/vfs.h"
+#include "lib/vfs/utilvfs.h"
+#include "lib/vfs/xdirentry.h"
+#include "lib/vfs/path.h"
+#include "lib/widget.h" 
+
+#define SMBFS_NAME "smbfs"
+
+struct smb_dir_handle {
+    int fd;
+    char base_url[1024];
+};
+
+static struct vfs_class smbfs_subclass;
+static struct vfs_class *vfs_smbfs_ops = &smbfs_subclass;
+void vfs_init_smbfs(void);
+
+/* --- HELPER: Fix URL ---
+   Translates MC paths into valid SMB URLs for the library. */
+static void make_valid_url(const char *input, char *output, size_t size) {
+    const char *slash = strchr(input, '/');
+    if (slash) {
+        if (*(slash+1) == '/') slash += 2; 
+        const char *path_part = strchr(slash, '/'); 
+        if (path_part) {
+            snprintf(output, size, "smb://%s", slash);
+        } else {
+            /* Defaults to the verified 'teja' share if no path is provided */
+            snprintf(output, size, "smb://%s/teja", slash);
+        }
+    } else {
+        snprintf(output, size, "%s", input);
+    }
+}
+
+/* --- AUTHENTICATION: MANUAL UI --- 
+   Replaces hardcoded credentials with interactive MC dialogs. */
+static void smbfs_auth_callback (const char *server, const char *share,
+                     char *workgroup, int wgmaxlen, char *username, int unmaxlen,
+                     char *password, int pwmaxlen)
+{
+    (void) server; 
+    (void) share;  
+
+    char *input_user;
+    char *input_pass;
+
+    /* Uses 5 arguments to match the MC function signature */
+    input_user = input_dialog ("SMB Authentication", "Enter Username:", "smb_auth", "", 0);
+    if (input_user) {
+        strncpy(username, input_user, unmaxlen - 1);
+        g_free(input_user);
+    } else {
+        strncpy(username, "Guest", unmaxlen - 1);
+    }
+
+    input_pass = input_dialog ("SMB Authentication", "Enter Password:", "smb_auth", "", 0);
+    if (input_pass) {
+        strncpy(password, input_pass, pwmaxlen - 1);
+        g_free(input_pass);
+    } else {
+        strncpy(password, "", pwmaxlen - 1);
+    }
+
+    strncpy(workgroup, "WORKGROUP", wgmaxlen - 1);
+}
+
+/* --- VFS CORE FUNCTIONS --- */
+
+static int smbfs_stat (const vfs_path_t *vpath, struct stat *buf) {
+    char url[1024];
+    make_valid_url(vfs_path_as_str(vpath), url, sizeof(url));
+    if (smbc_stat(url, buf) < 0) return -1;
+    /* Forces directory mode to allow MC to enter the remote folders */
+    if (!S_ISDIR(buf->st_mode) && !S_ISREG(buf->st_mode)) buf->st_mode |= S_IFDIR;
+    return 0;
+}
+
+static void * smbfs_opendir (const vfs_path_t *vpath) {
+    char url[1024];
+    make_valid_url(vfs_path_as_str(vpath), url, sizeof(url));
+    int fd = smbc_opendir(url);
+    if (fd < 0) return NULL;
+    struct smb_dir_handle *handle = g_malloc(sizeof(struct smb_dir_handle));
+    handle->fd = fd;
+    strncpy(handle->base_url, url, sizeof(handle->base_url) - 1);
+    return handle;
+}
+
+/* --- DIRECTORY READING ---
+   Fixed to skip internal dots and use proper GLib memory management. */
+static struct vfs_dirent * smbfs_readdir (void *data) {
+    struct smb_dir_handle *handle = (struct smb_dir_handle *)data;
+    static struct vfs_dirent vfs_entry;
+    struct smbc_dirent *smb_entry;
+
+    /* Clean up previous entry to prevent memory leaks */
+    g_free (vfs_entry.d_name);
+    vfs_entry.d_name = NULL;
+
+    smb_entry = smbc_readdir(handle->fd);
+    if (!smb_entry) return NULL;
+
+    /* Skip "." and ".." as MC handles these internally */
+    if (strcmp(smb_entry->name, ".") == 0 || strcmp(smb_entry->name, "..") == 0) {
+        return smbfs_readdir(data);
+    }
+
+    vfs_entry.d_name = g_strdup (smb_entry->name);
+    vfs_entry.d_ino = 1; /* Dummy inode required for VFS */
+    
+    if (smb_entry->smbc_type == SMBC_DIR) {
+        vfs_entry.d_type = DT_DIR;
+    } else {
+        vfs_entry.d_type = DT_REG;
+    }
+    return &vfs_entry;
+}
+
+static int smbfs_closedir (void *data) {
+    struct smb_dir_handle *handle = (struct smb_dir_handle *)data;
+    smbc_closedir(handle->fd);
+    g_free(handle);
+    return 0;
+}
+
+static int smbfs_dummy_path (const vfs_path_t *vpath) { (void) vpath; return 0; }
+static int smbfs_fstat (void *data, struct stat *buf) { return smbc_fstat((int)(long)data, buf); }
+
+static int smbfs_init (struct vfs_class *me) { 
+    (void) me;
+    /* Suppress deprecation warnings for smbc_init in modern compilers */
+    #pragma GCC diagnostic push
+    #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    return smbc_init(smbfs_auth_callback, 0) < 0 ? 0 : 1; 
+    #pragma GCC diagnostic pop
+}
+
+static void smbfs_done (struct vfs_class *me) { (void) me; }
+static void smbfs_fill_names (struct vfs_class *me, fill_names_f func) { (void) me; (void) func; }
+
+/* --- VFS REGISTRATION ---
+   Registers the class with MC's internal Virtual File System. */
+void vfs_init_smbfs (void) {
+    vfs_init_class (&smbfs_subclass, SMBFS_NAME, VFSF_REMOTE, "smb");
+    vfs_smbfs_ops->init = smbfs_init;
+    vfs_smbfs_ops->done = smbfs_done;
+    vfs_smbfs_ops->fill_names = smbfs_fill_names;
+    vfs_smbfs_ops->stat = smbfs_stat;
+    vfs_smbfs_ops->lstat = smbfs_stat;
+    vfs_smbfs_ops->fstat = smbfs_fstat;
+    vfs_smbfs_ops->opendir = smbfs_opendir;
+    vfs_smbfs_ops->readdir = smbfs_readdir;
+    vfs_smbfs_ops->closedir = smbfs_closedir;
+    vfs_smbfs_ops->chdir = smbfs_dummy_path;
+    vfs_smbfs_ops->unlink = smbfs_dummy_path;
+    vfs_smbfs_ops->rmdir = smbfs_dummy_path;
+    vfs_register_class (vfs_smbfs_ops);
+}

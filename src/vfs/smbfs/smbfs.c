@@ -50,7 +50,6 @@ void vfs_init_smbfs(void);
  * 2. HELPER FUNCTIONS & AUTHENTICATION
  * ========================================================================= */
 
-/* Fixes the URL format to ensure libsmbclient reads it correctly */
 static void fix_url(const char *input, char *output, size_t size) {
     const char *real_start = strstr(input, "smb://");
     if (real_start) {
@@ -60,7 +59,6 @@ static void fix_url(const char *input, char *output, size_t size) {
     }
 }
 
-/* Reads credentials from ~/.smbcredentials to skip manual login */
 static void load_credentials_from_file(char *un, int unlen, char *pw, int pwlen) {
     char *homedir = getenv("HOME");
     if (!homedir) return;
@@ -69,11 +67,10 @@ static void load_credentials_from_file(char *un, int unlen, char *pw, int pwlen)
     snprintf(filepath, sizeof(filepath), "%s/.smbcredentials", homedir);
 
     FILE *f = fopen(filepath, "r");
-    if (!f) return; /* File doesn't exist, fallback to interactive dialog */
+    if (!f) return; 
 
     char line[256];
     while (fgets(line, sizeof(line), f)) {
-        /* Remove newline character from the end */
         line[strcspn(line, "\r\n")] = 0;
 
         if (strncmp(line, "username=", 9) == 0 && !un[0]) {
@@ -87,20 +84,14 @@ static void load_credentials_from_file(char *un, int unlen, char *pw, int pwlen)
     fclose(f);
 }
 
-/* Authentication Callback */
 static void smbfs_auth_fn(SMBCCTX *c, const char *srv, const char *shr,
                           char *wg, int wglen, char *un, int unlen,
                           char *pw, int pwlen) {
     (void)c; (void)srv; (void)shr;
-    
     strncpy(wg, "WORKGROUP", wglen - 1);
     
-    /* Attempt to load from hidden file first */
-    if (!un[0] || !pw[0]) {
-        load_credentials_from_file(un, unlen, pw, pwlen);
-    }
+    if (!un[0] || !pw[0]) load_credentials_from_file(un, unlen, pw, pwlen);
 
-    /* Fallback 1: Check if Username is still missing */
     if (!un[0]) {
         char *res = input_dialog("SMB Auth", "Enter Username:", "smb-user", "", 0);
         if (res) {
@@ -109,8 +100,6 @@ static void smbfs_auth_fn(SMBCCTX *c, const char *srv, const char *shr,
             g_free(res);
         }
     }
-
-    /* Fallback 2: Check if Password is still missing */
     if (!pw[0]) {
         char *res = input_dialog("SMB Auth", "Enter Password:", "smb-pass", "", 0);
         if (res) {
@@ -131,9 +120,13 @@ static int smbfs_init(struct vfs_class *me) {
     global_ctx = smbc_new_context();
     if (!global_ctx) return 0;
     
-    smbc_setDebug(global_ctx, 0);
+    int debug_level = 0;
+    if (getenv("SMB_DEBUG")) debug_level = atoi(getenv("SMB_DEBUG"));
+    smbc_setDebug(global_ctx, debug_level);
+    
     smbc_setFunctionAuthDataWithContext(global_ctx, smbfs_auth_fn);
     smbc_setOptionProtocols(global_ctx, "SMB2", "SMB3");
+    smbc_setTimeout(global_ctx, 10000);
     
     if (!smbc_init_context(global_ctx)) {
         smbc_free_context(global_ctx, 1);
@@ -144,7 +137,10 @@ static int smbfs_init(struct vfs_class *me) {
 
 static void smbfs_done(struct vfs_class *me) {
     (void)me;
-    if (global_ctx) smbc_free_context(global_ctx, 1);
+    if (global_ctx) {
+        smbc_free_context(global_ctx, 1);
+        global_ctx = NULL;
+    }
 }
 
 
@@ -248,6 +244,7 @@ static void *smbfs_opendir(const vfs_path_t *vpath) {
     handle->fd = fd;
     return handle;
 }
+
 static struct vfs_dirent *smbfs_readdir(void *data) {
     struct smb_dir_handle *handle = (struct smb_dir_handle *)data;
     struct smbc_dirent *entry;
@@ -263,7 +260,6 @@ static struct vfs_dirent *smbfs_readdir(void *data) {
     vfs_entry->d_name = vfs_entry->d_name_str->str;
     vfs_entry->d_ino = 1;
     
-    /* THE MAGIC FIX: Treat Directories AND File Shares as folders */
     if (entry->smbc_type == SMBC_DIR || 
         entry->smbc_type == SMBC_FILE_SHARE || 
         entry->smbc_type == SMBC_WORKGROUP || 
@@ -301,10 +297,14 @@ static int smbfs_rmdir(const vfs_path_t *vpath) {
     return smbc_getFunctionRmdir(global_ctx)(global_ctx, url);
 }
 
+static int smbfs_rename(const vfs_path_t *vpath1, const vfs_path_t *vpath2) {
+    char url1[1024], url2[1024];
+    fix_url(vfs_path_as_str(vpath1), url1, sizeof(url1));
+    fix_url(vfs_path_as_str(vpath2), url2, sizeof(url2));
+    return smbc_getFunctionRename(global_ctx)(global_ctx, url1, global_ctx, url2);
+}
 
-/* =========================================================================
- * 7. SAFE DUMMIES (Crash Prevention for Unsupported Features)
- * ========================================================================= */
+
 /* =========================================================================
  * 7. ADVANCED ATTRIBUTE MANIPULATION (Permissions, Owners, Time)
  * ========================================================================= */
@@ -315,7 +315,6 @@ static int smbfs_chmod(const vfs_path_t *vpath, mode_t mode) {
     return smbc_getFunctionChmod(global_ctx)(global_ctx, url, mode);
 }
 
-/* libsmbclient does not expose a chown getter here, reverting to Safe Dummy */
 static int smbfs_chown(const vfs_path_t *vpath, uid_t owner, gid_t group) { 
     (void)vpath; (void)owner; (void)group; 
     return 0; 
@@ -325,20 +324,18 @@ static int smbfs_utime(const vfs_path_t *vpath, mc_timesbuf_t *times) {
     char url[1024];
     fix_url(vfs_path_as_str(vpath), url, sizeof(url));
     
-    /* Convert MC's timespec (nanoseconds) to Samba's timeval (microseconds) */
     const struct timespec *ts = (const struct timespec *)times;
     struct timeval tv[2];
     
-    /* Access Time */
     tv[0].tv_sec = ts[0].tv_sec;
     tv[0].tv_usec = ts[0].tv_nsec / 1000;
     
-    /* Modify Time */
     tv[1].tv_sec = ts[1].tv_sec;
     tv[1].tv_usec = ts[1].tv_nsec / 1000;
     
     return smbc_getFunctionUtimes(global_ctx)(global_ctx, url, tv);
 }
+
 static int smbfs_readlink(const vfs_path_t *vpath, char *buf, size_t size) { (void)vpath; (void)buf; (void)size; return -1; }
 static int smbfs_symlink(const vfs_path_t *vpath1, const vfs_path_t *vpath2) { (void)vpath1; (void)vpath2; return -1; }
 static int smbfs_link(const vfs_path_t *vpath1, const vfs_path_t *vpath2) { (void)vpath1; (void)vpath2; return -1; }
@@ -380,6 +377,7 @@ void vfs_init_smbfs(void) {
     vfs_smbfs_ops->mkdir = smbfs_mkdir;
     vfs_smbfs_ops->unlink = smbfs_unlink;
     vfs_smbfs_ops->rmdir = smbfs_rmdir;
+    vfs_smbfs_ops->rename = smbfs_rename;
     
     vfs_smbfs_ops->readlink = smbfs_readlink;
     vfs_smbfs_ops->symlink = smbfs_symlink;

@@ -26,9 +26,10 @@
 #define SMBFS_NAME "smbfs"
 
 /* =========================================================================
- * 1. GLOBAL VARIABLES & STRUCTURES
+ * 1. GLOBAL VARIABLES AND STRUCTURES
  * ========================================================================= */
 
+/* Wrappers for network file and directory handles. */
 struct smb_dir_handle { 
     SMBCFILE *fd; 
 };
@@ -38,18 +39,22 @@ struct smb_file_handle {
     char *url; 
 };
 
+/* Global context for managing network state. */
 static SMBCCTX *global_ctx = NULL;
+
+/* VFS class structures for function registration. */
 static struct vfs_class smbfs_subclass;
 static struct vfs_class *vfs_smbfs_ops = &smbfs_subclass;
 
-/* Forward declaration */
+/* Forward declaration. */
 void vfs_init_smbfs(void);
 
 
 /* =========================================================================
- * 2. HELPER FUNCTIONS & AUTHENTICATION
+ * 2. HELPER FUNCTIONS AND AUTHENTICATION
  * ========================================================================= */
 
+/* Ensures the target URL begins with the required smb prefix. */
 static void fix_url(const char *input, char *output, size_t size) {
     const char *real_start = strstr(input, "smb://");
     if (real_start) {
@@ -59,6 +64,7 @@ static void fix_url(const char *input, char *output, size_t size) {
     }
 }
 
+/* Parses a hidden local credentials file for silent login. */
 static void load_credentials_from_file(char *un, int unlen, char *pw, int pwlen) {
     char *homedir = getenv("HOME");
     if (!homedir) return;
@@ -84,13 +90,17 @@ static void load_credentials_from_file(char *un, int unlen, char *pw, int pwlen)
     fclose(f);
 }
 
+/* Authentication callback. Attempts silent login first before falling back to UI prompts. */
 static void smbfs_auth_fn(SMBCCTX *c, const char *srv, const char *shr,
                           char *wg, int wglen, char *un, int unlen,
                           char *pw, int pwlen) {
     (void)c; (void)srv; (void)shr;
+    
     strncpy(wg, "WORKGROUP", wglen - 1);
     
-    if (!un[0] || !pw[0]) load_credentials_from_file(un, unlen, pw, pwlen);
+    if (!un[0] || !pw[0]) {
+        load_credentials_from_file(un, unlen, pw, pwlen);
+    }
 
     if (!un[0]) {
         char *res = input_dialog("SMB Auth", "Enter Username:", "smb-user", "", 0);
@@ -112,9 +122,10 @@ static void smbfs_auth_fn(SMBCCTX *c, const char *srv, const char *shr,
 
 
 /* =========================================================================
- * 3. CONNECTION INITIALIZATION & CLEANUP
+ * 3. CONNECTION INITIALIZATION AND CLEANUP
  * ========================================================================= */
 
+/* Initializes the network engine and sets protocol limits and debugging. */
 static int smbfs_init(struct vfs_class *me) {
     (void)me;
     global_ctx = smbc_new_context();
@@ -135,6 +146,7 @@ static int smbfs_init(struct vfs_class *me) {
     return 1;
 }
 
+/* Terminates the network context and frees memory on exit. */
 static void smbfs_done(struct vfs_class *me) {
     (void)me;
     if (global_ctx) {
@@ -145,9 +157,10 @@ static void smbfs_done(struct vfs_class *me) {
 
 
 /* =========================================================================
- * 4. CORE FILE I/O (Read, Write, Seek)
+ * 4. CORE FILE IO
  * ========================================================================= */
 
+/* Maps POSIX flags to SMB flags and establishes a network file connection. */
 static void *smbfs_open(const vfs_path_t *vpath, int flags, mode_t mode) {
     char url[1024];
     fix_url(vfs_path_as_str(vpath), url, sizeof(url));
@@ -184,6 +197,7 @@ static ssize_t smbfs_write(void *data, const char *buffer, size_t count) {
     return smbc_getFunctionWrite(global_ctx)(global_ctx, handle->fd, (void *)buffer, count);
 }
 
+/* Repositions the file offset pointer for random access. */
 static off_t smbfs_lseek(void *data, off_t offset, int whence) {
     struct smb_file_handle *handle = (struct smb_file_handle *)data;
     return smbc_getFunctionLseek(global_ctx)(global_ctx, handle->fd, offset, whence);
@@ -199,9 +213,10 @@ static int smbfs_close(void *data) {
 
 
 /* =========================================================================
- * 5. FILE STATISTICS (Size, Permissions)
+ * 5. FILE STATISTICS
  * ========================================================================= */
 
+/* Queries network metadata for a given path and defines directory types. */
 static int smbfs_stat(const vfs_path_t *vpath, struct stat *buf) {
     char url[1024];
     fix_url(vfs_path_as_str(vpath), url, sizeof(url));
@@ -214,6 +229,7 @@ static int smbfs_stat(const vfs_path_t *vpath, struct stat *buf) {
     return 0;
 }
 
+/* Queries network metadata using an active file handle. */
 static int smbfs_fstat(void *data, struct stat *buf) { 
     struct smb_file_handle *handle = (struct smb_file_handle *)data;
     
@@ -231,7 +247,7 @@ static int smbfs_fstat(void *data, struct stat *buf) {
 
 
 /* =========================================================================
- * 6. DIRECTORY OPERATIONS (Listing, Creating, Deleting)
+ * 6. DIRECTORY OPERATIONS
  * ========================================================================= */
 
 static void *smbfs_opendir(const vfs_path_t *vpath) {
@@ -245,6 +261,7 @@ static void *smbfs_opendir(const vfs_path_t *vpath) {
     return handle;
 }
 
+/* Reads directory contents and maps network shares to standard directory types. */
 static struct vfs_dirent *smbfs_readdir(void *data) {
     struct smb_dir_handle *handle = (struct smb_dir_handle *)data;
     struct smbc_dirent *entry;
@@ -306,7 +323,7 @@ static int smbfs_rename(const vfs_path_t *vpath1, const vfs_path_t *vpath2) {
 
 
 /* =========================================================================
- * 7. ADVANCED ATTRIBUTE MANIPULATION (Permissions, Owners, Time)
+ * 7. ADVANCED ATTRIBUTE MANIPULATION
  * ========================================================================= */
 
 static int smbfs_chmod(const vfs_path_t *vpath, mode_t mode) { 
@@ -315,11 +332,13 @@ static int smbfs_chmod(const vfs_path_t *vpath, mode_t mode) {
     return smbc_getFunctionChmod(global_ctx)(global_ctx, url, mode);
 }
 
+/* Safe dummy function. Returns success without modifying ownership to prevent cross platform permission corruption. */
 static int smbfs_chown(const vfs_path_t *vpath, uid_t owner, gid_t group) { 
     (void)vpath; (void)owner; (void)group; 
     return 0; 
 }
 
+/* Preserves file creation and modification dates during network transfers. */
 static int smbfs_utime(const vfs_path_t *vpath, mc_timesbuf_t *times) { 
     char url[1024];
     fix_url(vfs_path_as_str(vpath), url, sizeof(url));
@@ -336,6 +355,7 @@ static int smbfs_utime(const vfs_path_t *vpath, mc_timesbuf_t *times) {
     return smbc_getFunctionUtimes(global_ctx)(global_ctx, url, tv);
 }
 
+/* Dummy implementations for unsupported actions. */
 static int smbfs_readlink(const vfs_path_t *vpath, char *buf, size_t size) { (void)vpath; (void)buf; (void)size; return -1; }
 static int smbfs_symlink(const vfs_path_t *vpath1, const vfs_path_t *vpath2) { (void)vpath1; (void)vpath2; return -1; }
 static int smbfs_link(const vfs_path_t *vpath1, const vfs_path_t *vpath2) { (void)vpath1; (void)vpath2; return -1; }
@@ -347,9 +367,10 @@ static void smbfs_fill_names(struct vfs_class *me, fill_names_f func) { (void)me
 
 
 /* =========================================================================
- * 8. VFS REGISTRATION (Tying it all together)
+ * 8. VFS REGISTRATION
  * ========================================================================= */
 
+/* Maps implemented subroutines to the VFS function table. */
 void vfs_init_smbfs(void) {
     vfs_init_class(&smbfs_subclass, SMBFS_NAME, VFSF_REMOTE, "smb");
     

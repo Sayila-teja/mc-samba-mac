@@ -1,4 +1,4 @@
-# Native SMB Virtual File System for Midnight Commander (macOS)
+# SMB Virtual File System for Midnight Commander 
 
 **Author:** Teja Sayila (Concordia University - M.Eng. Electrical and Computer Engineering)
 **Course:** ENGR 6791
